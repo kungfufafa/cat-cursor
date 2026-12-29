@@ -3,6 +3,8 @@ on:
   push:
     branches: [main, windows]
     paths: ['windows/**', 'Sounds/**', 'Languages/**', '.github/workflows/windows.yml']
+  pull_request:
+    paths: ['windows/**', 'Sounds/**', 'Languages/**', '.github/workflows/windows.yml']
 permissions:
   contents: read
 jobs:
@@ -24,6 +26,12 @@ jobs:
             Copy-Item cat.ico ../shots; dotnet build -c Release -o out -nologo -v q
           }
           Get-ChildItem out | Format-Table Name, Length
+      - name: Build the installer
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { "Inno Setup 6 is not on this machine: no $iscc"; exit 1 }
+          & $iscc installer.iss
+          if ($LASTEXITCODE) { exit 1 }
       - name: Test
         run: |
           $bad = 0; $s = (Resolve-Path ../shots).Path
@@ -45,10 +53,139 @@ jobs:
           Start-Process $e -Wait; "copies after opening it twice: " + (Get-Process 'Cat Cursor').Count
           $p.Kill(); Start-Sleep 2; $left = @(Get-Process 'Cat Cursor' -ErrorAction SilentlyContinue).Count; "copies after it was killed: $left"
           if ($left) { exit 1 }
+      - name: Install, update and uninstall
+        timeout-minutes: 5
+        run: |
+          Remove-Item Env:CATCURSOR_DIR       # the real settings folder this time, as people have it
+          Add-Type -AssemblyName System.Drawing
+          Add-Type @'
+          using System; using System.Runtime.InteropServices;
+          public static class Look
+          {
+              [StructLayout(LayoutKind.Sequential)] public struct RECT { public int l, t, r, b; }
+              [StructLayout(LayoutKind.Sequential)] struct BITMAPINFO { public int size, w, h; public short planes, bpp; public int compression, image, xppm, yppm, used, important, color; }
+              delegate bool EachWindow(IntPtr h, IntPtr l);
+              [DllImport("user32.dll")] static extern bool EnumWindows(EachWindow f, IntPtr l);
+              [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+              [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+              [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+              [DllImport("user32.dll")] static extern IntPtr LoadCursor(IntPtr inst, IntPtr name);
+              [DllImport("user32.dll")] static extern bool DrawIconEx(IntPtr dc, int x, int y, IntPtr icon, int w, int h, int step, IntPtr brush, int flags);
+              [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+              [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr dc, ref BITMAPINFO bi, uint usage, out IntPtr bits, IntPtr section, uint offset);
+              [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
+              [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr o);
+              [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+              [DllImport("gdi32.dll")] static extern bool GdiFlush();
+
+              // Windows' arrow as it looks right now, as a number, like the app's own SystemPointer.Fingerprint
+              public static long Arrow()
+              {
+                  var bi = new BITMAPINFO { size = 40, w = 64, h = -64, planes = 1, bpp = 32 }; IntPtr bits;
+                  IntPtr dc = CreateCompatibleDC(IntPtr.Zero), bmp = CreateDIBSection(dc, ref bi, 0, out bits, IntPtr.Zero, 0), old = SelectObject(dc, bmp);
+                  DrawIconEx(dc, 0, 0, LoadCursor(IntPtr.Zero, (IntPtr)32512), 64, 64, 0, IntPtr.Zero, 3); GdiFlush();
+                  var p = new int[64 * 64]; Marshal.Copy(bits, p, 0, p.Length); SelectObject(dc, old); DeleteObject(bmp); DeleteDC(dc);
+                  long n = 17; foreach (int x in p) n = n * 31 + x; return n;
+              }
+              // Where the biggest visible window of these processes is
+              public static RECT Window(int[] pids)
+              {
+                  var best = new RECT();
+                  EnumWindows((h, l) => { uint pid; RECT r; GetWindowThreadProcessId(h, out pid); if (Array.IndexOf(pids, (int)pid) >= 0 && IsWindowVisible(h) && GetWindowRect(h, out r) && (long)(r.r - r.l) * (r.b - r.t) > (long)(best.r - best.l) * (best.b - best.t)) best = r; return true; }, IntPtr.Zero);
+                  return best;
+              }
+          }
+          '@
+          $bad = 0; $shots = (Resolve-Path ../shots).Path; $silent = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
+          $setup = (Resolve-Path out/Cat-Cursor-Setup.exe).Path; $built = (Resolve-Path "out/Cat Cursor.exe").Path
+          $app = [Environment]::GetFolderPath('LocalApplicationData') + '\Programs\Cat Cursor'; $exe = "$app\Cat Cursor.exe"; $data = [Environment]::GetFolderPath('ApplicationData') + '\Cat Cursor'
+          $menu = [Environment]::GetFolderPath('Programs') + '\Cat Cursor.lnk'; $desktop = [Environment]::GetFolderPath('Desktop') + '\Cat Cursor.lnk'
+          $entry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{72020095-5B60-42AA-BDDA-BE2C603A58FC}_is1'
+          $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'; $approved = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+          $v = (Get-Item $built).VersionInfo; $version = "$($v.FileMajorPart).$($v.FileMinorPart).$($v.FileBuildPart)"; $arrow = [Look]::Arrow()
+          function Check($ok, $what) { if ($ok) { "ok    $what" } else { "FAIL  $what"; $script:bad = 1 } }
+          function Soon([scriptblock]$ok, $secs) { $t = [Diagnostics.Stopwatch]::StartNew(); while (!(& $ok)) { if ($t.Elapsed.TotalSeconds -gt $secs) { return $false }; Start-Sleep -Milliseconds 200 }; $true }
+          function Run($file, $arguments, $secs) { $p = Start-Process $file $arguments -PassThru; $null = $p.Handle; if ($p.WaitForExit($secs * 1000)) { $p.ExitCode } else { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; "still running after $secs s" } }
+          function Copies { @(Get-Process 'Cat Cursor*' -ErrorAction SilentlyContinue) }
+          function Value($key) { (Get-ItemProperty $key -ErrorAction SilentlyContinue).'Cat Cursor' }
+          function Open($file, $how) { if ($how) { Start-Process $file $how } else { Start-Process $file }; Check (Soon { [Look]::Arrow() -ne $arrow } 20) "the arrow changes while $file runs" }
+          function Closed($what) { Check ((Copies).Count -eq 0) "${what}: no copy left running"; Check ([Look]::Arrow() -eq $arrow) "${what}: the arrow is back" }
+          function Install($what, $more) { $code = Run $setup "$silent $more" 90; Check ($code -eq 0) "${what}: setup returns 0 ($code)" }
+          # The uninstaller runs again from a temporary copy, which ends after the first one returns
+          function Uninstall($more) {
+            $u = (Get-ItemProperty $entry -ErrorAction SilentlyContinue).UninstallString
+            if (!$u) { Check $false 'there is an uninstaller to run'; return }
+            $code = Run $u.Trim('"') "$silent $more" 90; Check ($code -eq 0) "the uninstaller returns 0 ($code)"
+            Check (Soon { !(Get-Process '_unins*' -ErrorAction SilentlyContinue) -and !(Test-Path $app) } 30) 'the uninstaller finishes'
+          }
+          function Wizard { [Look]::Window([int[]]@(Get-Process 'Cat-Cursor-Setup*' -ErrorAction SilentlyContinue | ForEach-Object Id)) }
+          function Shoot($lang) {
+            Start-Process $setup "/LANG=$lang"
+            Check (Soon { $w = Wizard; $w.r - $w.l -gt 300 } 30) "the setup wizard opens in $lang"
+            Start-Sleep 2; $w = Wizard
+            if ($w.r -gt $w.l) { $b = [Drawing.Bitmap]::new($w.r - $w.l, $w.b - $w.t); $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen($w.l, $w.t, 0, 0, $b.Size); $b.Save("$shots\setup-$lang.png", [Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $b.Dispose() }
+            Get-Process 'Cat-Cursor-Setup*' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Check (Soon { !(Get-Process 'Cat-Cursor-Setup*' -ErrorAction SilentlyContinue) } 10) "the $lang wizard closes"
+          }
+
+          Shoot en; Shoot ja
+
+          $t = [Diagnostics.Stopwatch]::StartNew(); $code = Run $built '--quit' 15
+          Check ($code -eq 0 -and $t.Elapsed.TotalSeconds -lt 4) ('--quit with nothing running returns {0} in {1:N1} s' -f $code, $t.Elapsed.TotalSeconds)
+
+          "--- Moving over from the zip, while it runs and starts with Windows"
+          New-Item -ItemType Directory $data -Force | Out-Null; Set-Content "$data\mine.txt" 'my own characters'
+          $zip = "$env:TEMP\Cat Cursor from the zip"; New-Item -ItemType Directory $zip -Force | Out-Null; Copy-Item $built $zip
+          Set-ItemProperty $run 'Cat Cursor' "`"$zip\Cat Cursor.exe`" --background"
+          Open "$zip\Cat Cursor.exe"
+          Install 'over the zip copy'; Closed 'setup over the zip copy'
+          Check (Test-Path $exe) "installed in $app"
+          Check (Test-Path $menu) 'in the Start menu'
+          Check (!(Test-Path $desktop)) 'no desktop shortcut unless asked'
+          $e = Get-ItemProperty $entry -ErrorAction SilentlyContinue
+          Check ($e.DisplayName -eq 'Cat Cursor' -and $e.DisplayVersion -eq $version -and $e.Publisher -eq 'brocketdesign') "Settings > Apps shows Cat Cursor $version by brocketdesign: $($e.DisplayName) $($e.DisplayVersion) $($e.Publisher)"
+          Check ($e.DisplayIcon -eq $exe) "with the app's icon: $($e.DisplayIcon)"
+          Check ((Value $run) -eq "`"$exe`" --background") "starting with Windows opens the installed app now: $(Value $run)"
+
+          "--- Updating while the installed app runs"
+          Open $exe '--background'
+          Install 'over the running app'; Closed 'setup over the installed app'
+          $all = @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' | Where-Object { $_.GetValue('DisplayName') -like 'Cat Cursor*' })
+          Check ($all.Count -eq 1) "one Cat Cursor in Settings > Apps ($($all.Count))"
+
+          "--- Uninstalling while it runs"
+          Open $exe '--background'
+          if (!(Test-Path $approved)) { New-Item $approved -Force | Out-Null }
+          New-ItemProperty $approved 'Cat Cursor' -PropertyType Binary -Value ([byte[]](3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)) -Force | Out-Null     # what Task Manager writes when it is turned off there
+          Uninstall ''; Closed 'uninstall'
+          Check (!(Test-Path $app)) 'its folder is gone'
+          Check (!(Test-Path $menu)) 'gone from the Start menu'
+          Check (!(Test-Path $entry)) 'gone from Settings > Apps'
+          Check ($null -eq (Value $run)) 'no longer starts with Windows'
+          Check ($null -eq (Value $approved)) 'nothing left in StartupApproved'
+          Check (Test-Path "$data\mine.txt") 'your own characters and settings stay'
+
+          "--- Installing again with a desktop shortcut, then uninstalling with /PURGE=yes"
+          Install 'again' '/TASKS=desktopicon'
+          Check (Test-Path $desktop) 'a desktop shortcut when asked'
+          Check ($null -eq (Value $run)) 'setup does not make it start with Windows by itself'
+          Set-ItemProperty $run 'Cat Cursor' "`"$exe`" --background"     # what "Open when I sign in" writes
+          Uninstall '/PURGE=yes'
+          Check (!(Test-Path $desktop)) 'the desktop shortcut is gone'
+          Check (Soon { !(Test-Path $data) } 10) 'your characters and settings go too'
+          Check ($null -eq (Value $run)) 'starting with Windows, turned on after setup, goes too'
+
+          "--- --quit on a running copy uses its Quit event, long before the 5 s after which it kills"
+          Open $built
+          $t = [Diagnostics.Stopwatch]::StartNew(); $code = Run $built '--quit' 15
+          Check ($code -eq 0 -and $t.Elapsed.TotalSeconds -lt 4) ('--quit closes a running copy: {0} in {1:N1} s' -f $code, $t.Elapsed.TotalSeconds)
+          Closed '--quit'
+          exit $bad
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: windows
           path: |
             windows/out/Cat Cursor.exe
+            windows/out/Cat-Cursor-Setup.exe
             shots

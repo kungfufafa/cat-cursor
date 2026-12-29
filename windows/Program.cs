@@ -22,6 +22,7 @@ static class Program
     {
         string After(string flag) { int i = Array.IndexOf(args, flag); return i >= 0 && i + 1 < args.Length ? args[i + 1] : null; }
         if (After("--guard") is string pid) return Guard(int.Parse(pid));
+        if (args.Contains("--quit")) return Quit();
         bool testing = args.Any(a => a.EndsWith("test") || a == "--sheet" || a == "--icon");
         try
         {
@@ -43,6 +44,7 @@ static class Program
     static int Run(string[] args)
     {
         using (var one = new Mutex(true, Id, out bool first)) using (var show = new EventWaitHandle(false, EventResetMode.AutoReset, Id + ".Show"))
+        using (var quit = new EventWaitHandle(false, EventResetMode.AutoReset, Id + ".Quit"))
         {
             if (!first) { show.Set(); return 0; }       // already running: just open its window
             AppDomain.CurrentDomain.UnhandledException += (o, e) => SystemPointer.Restore(true);
@@ -56,9 +58,24 @@ static class Program
             if (!args.Contains("--background")) tray.OpenStudio();
             app.SessionEnding += (o, e) => { overlay.Stop(); model.Save(); };
             var wait = ThreadPool.RegisterWaitForSingleObject(show, (o, t) => app.Dispatcher.BeginInvoke(new Action(tray.OpenStudio)), null, -1, false);
+            var stop = ThreadPool.RegisterWaitForSingleObject(quit, (o, t) => app.Dispatcher.BeginInvoke(new Action(app.Shutdown)), null, -1, true);
             app.Run();
-            wait.Unregister(null); overlay.Stop(); model.Save(); tray.Dispose(); return 0;
+            wait.Unregister(null); stop.Unregister(null); overlay.Stop(); model.Save(); tray.Dispose(); return 0;
         }
+    }
+
+    /// For the installer: closes every copy in this Windows session, then gives the arrow back. 0 when none is left.
+    /// 1.4 has no Quit event and a copy showing a dialog can't close, so what is left after 5 s is killed. No Store here: it would make the settings folder again.
+    static int Quit()
+    {
+        try { if (EventWaitHandle.TryOpenExisting(Id + ".Quit", out var quit)) using (quit) quit.Set(); } catch (UnauthorizedAccessException) { }      // a copy run as administrator won't let us
+        var me = Process.GetCurrentProcess();
+        Process[] Others() => Process.GetProcesses().Where(p => p.Id != me.Id && p.SessionId == me.SessionId && p.ProcessName.StartsWith("Cat Cursor", StringComparison.OrdinalIgnoreCase)).ToArray();
+        var clock = Stopwatch.StartNew();
+        while (Others().Length > 0 && clock.ElapsedMilliseconds < 5000) Thread.Sleep(50);
+        foreach (var p in Others()) try { p.Kill(); p.WaitForExit(2000); } catch (Exception e) when (e is System.ComponentModel.Win32Exception || e is InvalidOperationException) { }  // gone already, or run as administrator
+        SystemPointer.Restore(true);
+        return Others().Length == 0 ? 0 : 1;
     }
 
     /// A second, sleeping copy of the app that gives the arrow back if the first one is killed.

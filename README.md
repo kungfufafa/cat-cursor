@@ -18,10 +18,14 @@ Your mouse pointer, replaced by a little cat that runs after your mouse. Or a fo
 
 ## Install on Windows
 
-1. Download the zip, right-click it and choose **Extract All**.
-2. Open **Cat Cursor.exe**. Windows shows a blue warning, because the app isn't signed (that needs a paid certificate). Click **More info > Run anyway**.
+1. Download **[Cat-Cursor-Setup.exe](https://github.com/kungfufafa/cat-cursor/releases/latest/download/Cat-Cursor-Setup.exe)** and open it. Windows shows a blue warning, because the app isn't signed (that needs a paid certificate). Click **More info > Run anyway**.
+2. Click **Install**. It needs no administrator password, and puts Cat Cursor in your Start menu.
 
-There is nothing else to install. The cat's icon sits next to the clock, and Control-Alt-Shift-C turns it on or off. To remove the app, quit it from that icon and delete the file.
+The cat's icon sits next to the clock, and Control-Alt-Shift-C turns it on or off. To update, run a newer setup file, even while the app is open.
+
+Rather not install anything? Download the zip instead, right-click it, choose **Extract All** and open **Cat Cursor.exe**. Windows shows the same blue warning.
+
+To uninstall, go to **Settings > Apps**, find Cat Cursor and choose **Uninstall**. It closes the app and gives you your normal arrow back, then asks whether to delete your own characters, pictures, added languages and settings too. Say **No** and they're still there if you install it again. If you use the zip, quit the app from its icon and delete the file.
 
 ## Turning it off
 
@@ -86,6 +90,7 @@ The settings come in two designs, red yarn and golden cat parts. Switch between 
 | `Lang.swift` | Languages, with one file each in `Languages/` |
 
 The Windows version is in `windows/` (C#, no extra packages). `dotnet build windows` makes it on a Windows PC, and GitHub builds and tests every change.
+For the setup file, run `dotnet build -c Release -o out` in `windows/`, then Inno Setup 6's `ISCC.exe installer.iss`.
 
 On a Mac, your own styles are saved in `~/Library/Application Support/Cat Cursor/styles.json`. `CATCURSOR_DIR=$(mktemp -d) "build/Cat Cursor.app/Contents/MacOS/CatCursor" --logictest` runs the checks without moving your pointer. `promo/` draws the video and pictures, and `promo/sound.py` makes every sound and the music.
 
